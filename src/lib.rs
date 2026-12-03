@@ -47,6 +47,12 @@
 //!   `path = "../x"` dependencies as flat siblings — a repo checked out
 //!   inside an umbrella workspace would otherwise resolve the umbrella's
 //!   lock instead of its own (the one its standalone CI uses).
+//! - A repo with a Biome config at its root gets each staged file in a
+//!   language Biome formats formatted with that config. The staged bytes
+//!   are Biome's formatting of the file's indexed blob, and the working copy
+//!   follows only while it still equals that blob. The `biome` on PATH must
+//!   be the version the config's `$schema` names, or the pass is skipped
+//!   with a warning.
 //!
 //! Partial commits (`git commit <paths>`): git runs the hook against a
 //! throwaway next-index holding only the pathspec files, then re-stages
@@ -734,6 +740,161 @@ fn freshen_lock(repo_root: &Path, lock_at_start: Option<&[u8]>) {
     }
 }
 
+const BIOME_CONFIG_NAMES: [&str; 4] = ["biome.json", "biome.jsonc", ".biome.json", ".biome.jsonc"];
+
+/// Extensions of the languages Biome formats, including the ones whose
+/// formatter a config must switch on (HTML and the frameworks).
+const BIOME_EXTENSIONS: [&str; 23] = [
+    "js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts", "json", "jsonc", "css", "scss",
+    "graphql", "gql", "md", "markdown", "yaml", "yml", "html", "htm", "vue", "svelte", "astro",
+];
+
+fn is_biome_source(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| BIOME_EXTENSIONS.contains(&extension))
+}
+
+/// The version a Biome config pins through its `$schema` URL, if it names one.
+fn pinned_biome_version(config: &str) -> Option<String> {
+    let text = std::fs::read_to_string(config).ok()?;
+    let (_, rest) = text.split_once("biomejs.dev/schemas/")?;
+    rest.split('/')
+        .next()
+        .filter(|version| !version.is_empty())
+        .map(String::from)
+}
+
+fn biome_version() -> Option<String> {
+    let out = output("biome", &["--version"])?;
+    Some(
+        String::from_utf8_lossy(&out)
+            .trim()
+            .trim_start_matches("Version:")
+            .trim()
+            .to_string(),
+    )
+}
+
+/// Biome's formatting of `bytes` as the file at `path`, under the repo's
+/// config; None if Biome could not format them (e.g. a syntax error). A file
+/// Biome leaves alone comes back as it went in: an ignored path exits 0, and
+/// a language whose formatter is off exits 1 with the bytes echoed.
+fn biome(path: &str, bytes: &[u8]) -> Option<Vec<u8>> {
+    let mut child = Command::new("biome")
+        .args(["format", &format!("--stdin-file-path={path}")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    child.stdin.take()?.write_all(bytes).ok()?;
+    let out = child.wait_with_output().ok()?;
+    (out.status.success() || out.stdout == bytes).then_some(out.stdout)
+}
+
+/// The staged paths that hold a regular file's blob, so a symlink's target
+/// text is never formatted as if it were the file's content.
+fn staged_regular_files(paths: &[&str]) -> Vec<String> {
+    let mut args = vec!["--literal-pathspecs", "ls-files", "-s", "-z", "--"];
+    args.extend(paths);
+    git_paths(&args)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|entry| {
+            let (meta, path) = entry.split_once('\t')?;
+            let regular = meta.starts_with("100644 ") || meta.starts_with("100755 ");
+            regular.then(|| path.to_string())
+        })
+        .collect()
+}
+
+struct BiomeFix {
+    file: String,
+    blob: Vec<u8>,
+    formatted: Option<Vec<u8>>,
+}
+
+/// Biome-formats the commit's own staged files with the repo's Biome config:
+/// the staged bytes are Biome's formatting of each file's indexed blob, so
+/// worktree contention is irrelevant to them, and the working copy follows
+/// only when it still equals that blob.
+fn biome_fix(config: &str, staged_names: &[String]) {
+    let candidates: Vec<&str> = staged_names
+        .iter()
+        .map(String::as_str)
+        .filter(|path| is_biome_source(path))
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let Some(version) = biome_version() else {
+        warn("biome is not installed; staged files were not formatted (CI may fail)");
+        return;
+    };
+    if let Some(pinned) = pinned_biome_version(config) {
+        if pinned != version {
+            warn(&format!(
+                "biome {version} is not the {pinned} that {config} pins; staged files were not formatted (CI may fail)"
+            ));
+            return;
+        }
+    }
+    // Biome 2.6.9 applies a config's `files.includes` exclusions to a stdin
+    // path only when that path exists on disk, so a staged file missing from
+    // the worktree would be formatted even where the config excludes it.
+    let files: Vec<String> = staged_regular_files(&candidates)
+        .into_iter()
+        .filter(|path| Path::new(path).exists())
+        .collect();
+    let mut fixes: Vec<BiomeFix> = Vec::new();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = files
+            .chunks(files.len().div_ceil(8).max(1))
+            .map(|chunk| {
+                scope.spawn(move || {
+                    chunk
+                        .iter()
+                        .filter_map(|file| {
+                            let blob = index_blob(file)?;
+                            let formatted = biome(file, &blob);
+                            Some(BiomeFix {
+                                file: file.clone(),
+                                blob,
+                                formatted,
+                            })
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        for worker in workers {
+            fixes.extend(worker.join().unwrap_or_default());
+        }
+    });
+    let mut staged = Vec::new();
+    for fix in fixes {
+        let Some(formatted) = fix.formatted else {
+            warn(&format!(
+                "could not format staged {} (CI will fail)",
+                fix.file
+            ));
+            continue;
+        };
+        if formatted == fix.blob || !stage_bytes(&fix.file, &formatted) {
+            continue;
+        }
+        if std::fs::read(&fix.file).is_ok_and(|tree| tree == fix.blob) {
+            let _ = std::fs::write(&fix.file, &formatted);
+        }
+        staged.push(fix.file);
+    }
+    if !staged.is_empty() {
+        eprintln!("commit-fix: biome fixed {}", staged.join(" "));
+    }
+}
+
 pub fn run() {
     let Some(root) = output("git", &["rev-parse", "--show-toplevel"]) else {
         return; // not a git repo
@@ -742,7 +903,14 @@ pub fn run() {
     // Canonical form, so workspace-relative diagnostic paths strip cleanly
     // even when temp dirs or symlinks give the two roots different spellings.
     let repo_root = std::fs::canonicalize(&repo_root).unwrap_or(repo_root);
-    if std::env::set_current_dir(&repo_root).is_err() || !repo_root.join("Cargo.toml").exists() {
+    if std::env::set_current_dir(&repo_root).is_err() {
+        return;
+    }
+    let cargo = repo_root.join("Cargo.toml").exists();
+    let biome_config = BIOME_CONFIG_NAMES
+        .into_iter()
+        .find(|name| repo_root.join(name).exists());
+    if !cargo && biome_config.is_none() {
         return;
     }
 
@@ -761,6 +929,20 @@ pub fn run() {
         return;
     }
 
+    // Staged paths; on a no-HEAD initial commit fall back to the full index.
+    let staged_names = git_paths(&["diff", "--cached", "--name-only", "-z"])
+        .or_else(|| git_paths(&["ls-files", "-z"]))
+        .unwrap_or_default();
+
+    if cargo {
+        fix_rust(&repo_root, &staged_names, pathspec_mode);
+    }
+    if let Some(config) = biome_config {
+        biome_fix(config, &staged_names);
+    }
+}
+
+fn fix_rust(repo_root: &Path, staged_names: &[String], pathspec_mode: bool) {
     // Unstaged-modified files before we touch anything: ride-along cleanup
     // never stages these (their tree state is someone's work in progress).
     let pre_wip: HashSet<String> = git_paths(&["diff", "--name-only", "-z"])
@@ -771,12 +953,8 @@ pub fn run() {
     // legitimately rewrite a stale lock, and that must not read as WIP.
     let lock_at_start = std::fs::read(repo_root.join("Cargo.lock")).ok();
 
-    let edition = manifest_edition(&repo_root);
+    let edition = manifest_edition(repo_root);
 
-    // Staged paths; on a no-HEAD initial commit fall back to the full index.
-    let staged_names = git_paths(&["diff", "--cached", "--name-only", "-z"])
-        .or_else(|| git_paths(&["ls-files", "-z"]))
-        .unwrap_or_default();
     let staged_set: HashSet<&str> = staged_names.iter().map(String::as_str).collect();
 
     // Tree-wide format, one rustfmt per tracked file (parallelized).
@@ -841,7 +1019,7 @@ pub fn run() {
 
     // Clippy needs a build — only pay for it when the commit touches Rust.
     if commits_rust {
-        clippy_fix(&repo_root, &staged_set, &pre_wip, &edition, pathspec_mode);
+        clippy_fix(repo_root, &staged_set, &pre_wip, &edition, pathspec_mode);
     }
     if commits_manifest {
         if pathspec_mode && !staged_set.contains("Cargo.lock") {
@@ -851,7 +1029,7 @@ pub fn run() {
                 "partial commit changes Cargo.toml without Cargo.lock; lock not freshened (CI may fail)",
             );
         } else {
-            freshen_lock(&repo_root, lock_at_start.as_deref());
+            freshen_lock(repo_root, lock_at_start.as_deref());
         }
     }
 }

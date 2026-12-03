@@ -1,6 +1,6 @@
 # commit-fix
 
-Fix Rust code as you commit without disturbing concurrent work. Prior art:
+Fix Rust code and Biome formatting as you commit without disturbing concurrent work. Prior art:
 [lint-staged](https://github.com/lint-staged/lint-staged), minus the stash — and
 minus the config. There are no options.
 
@@ -34,6 +34,15 @@ On every commit:
    including the case where the repo is checked out inside an umbrella
    workspace but CI builds it standalone (resolution runs in a momentary
    scratch export with `path = "../x"` dependencies as flat siblings).
+4. If the repo has a Biome config at its root (`biome.json`, `biome.jsonc`,
+   `.biome.json` or `.biome.jsonc`), each staged file in a language Biome
+   formats is formatted with that config **into the commit in flight**: the
+   fix is Biome's formatting of the file's own staged content, and the
+   working copy follows only when it still equals that content. Only staged
+   files are touched, and the config's own includes and ignores decide the
+   rest. The `biome` on your PATH must be the version the config's
+   `$schema` URL names, so the commit is formatted as CI will check it;
+   any other version skips the pass with a warning naming both.
 
 It **never blocks a commit**. Anything that fails — cargo missing, code that
 doesn't compile, a lock it can't fix — degrades to a `commit-fix WARN` line

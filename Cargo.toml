@@ -2,7 +2,7 @@
 name = "commit-fix"
 version = "0.2.3"
 edition = "2021"
-description = "Fix Rust code as you commit without disturbing concurrent work."
+description = "Fix Rust code and Biome formatting as you commit without disturbing concurrent work."
 license = "GPL-3.0-only"
 repository = "https://github.com/tylerlaprade/commit-fix"
 keywords = ["git", "hooks", "lint", "format", "pre-commit"]

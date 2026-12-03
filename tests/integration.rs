@@ -34,8 +34,8 @@ fn write(dir: &Path, rel: &str, content: &str) {
     std::fs::write(p, content).unwrap();
 }
 
-/// Fresh package repo with one committed lib.rs; returns its path.
-fn make_repo(name: &str) -> PathBuf {
+/// Fresh empty git repo; returns its path.
+fn init_repo(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "cfx-test-{name}-{}-{}",
         std::process::id(),
@@ -54,6 +54,12 @@ fn make_repo(name: &str) -> PathBuf {
     ] {
         sh(&dir, "git", &["config", k, v]);
     }
+    dir
+}
+
+/// Fresh package repo with one committed lib.rs; returns its path.
+fn make_repo(name: &str) -> PathBuf {
+    let dir = init_repo(name);
     write(
         &dir,
         "Cargo.toml",
@@ -67,7 +73,8 @@ fn make_repo(name: &str) -> PathBuf {
     dir
 }
 
-fn run_hook(dir: &Path, envs: &[(&str, &str)]) {
+/// Runs the hook and returns what it printed to stderr.
+fn run_hook(dir: &Path, envs: &[(&str, &str)]) -> String {
     let mut c = Command::new(BIN);
     c.current_dir(dir).env_remove("GIT_INDEX_FILE");
     for (k, v) in envs {
@@ -75,6 +82,7 @@ fn run_hook(dir: &Path, envs: &[(&str, &str)]) {
     }
     let out = c.output().unwrap();
     assert!(out.status.success(), "hook must always exit 0");
+    String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
 fn staged_blob(dir: &Path, rel: &str) -> String {
@@ -488,4 +496,131 @@ fn never_blocks_when_cargo_missing() {
         "the staged file's unfixed state must be warned about"
     );
     assert_eq!(staged_blob(&dir, "src/lib.rs"), UNFORMATTED);
+}
+
+const UNFORMATTED_JS: &str = "const a = {b:1}\n";
+const FORMATTED_JS: &str = "const a = { b: 1 };\n";
+const UNFORMATTED_MD: &str = "# Notes\n\n* item\n";
+const FORMATTED_MD: &str = "# Notes\n\n- item\n";
+const BIOME_CONFIG: &str = "{ \"files\": { \"includes\": [\"**\", \"!skip/**\"] } }\n";
+
+/// Fresh repo with no Cargo.toml and a committed Biome config.
+fn make_biome_repo(name: &str) -> PathBuf {
+    let dir = init_repo(name);
+    write(&dir, "biome.json", BIOME_CONFIG);
+    sh(&dir, "git", &["add", "-A"]);
+    sh(&dir, "git", &["commit", "-qm", "init"]);
+    dir
+}
+
+fn read(dir: &Path, rel: &str) -> String {
+    std::fs::read_to_string(dir.join(rel)).unwrap()
+}
+
+#[test]
+fn biome_formats_only_the_commits_own_files() {
+    let dir = make_repo("biome");
+    write(&dir, "biome.json", BIOME_CONFIG);
+    write(&dir, "web/bystander.js", UNFORMATTED_JS);
+    sh(&dir, "git", &["add", "-A"]);
+    sh(&dir, "git", &["commit", "-qm", "biome config"]);
+    write(&dir, "web/app.js", UNFORMATTED_JS);
+    write(&dir, "docs/notes.md", UNFORMATTED_MD);
+    write(&dir, "skip/raw.js", UNFORMATTED_JS);
+    write(&dir, "skip/gone.js", UNFORMATTED_JS);
+    sh(&dir, "git", &["add", "web/app.js", "docs", "skip"]);
+    std::fs::remove_file(dir.join("skip/gone.js")).unwrap();
+    let err = run_hook(&dir, &[]);
+    assert!(err.contains("commit-fix: biome fixed"), "{err}");
+    assert_eq!(staged_blob(&dir, "web/app.js"), FORMATTED_JS);
+    assert_eq!(staged_blob(&dir, "docs/notes.md"), FORMATTED_MD);
+    assert_eq!(
+        read(&dir, "web/app.js"),
+        FORMATTED_JS,
+        "an untouched working copy must follow the staged fix"
+    );
+    assert_eq!(
+        staged_blob(&dir, "skip/raw.js"),
+        UNFORMATTED_JS,
+        "the config's exclusions must hold"
+    );
+    assert_eq!(
+        staged_blob(&dir, "skip/gone.js"),
+        UNFORMATTED_JS,
+        "the config's exclusions must hold for a file missing from the worktree"
+    );
+    assert_eq!(
+        staged_blob(&dir, "web/bystander.js"),
+        UNFORMATTED_JS,
+        "a file the commit doesn't stage must stay unstaged"
+    );
+    assert_eq!(read(&dir, "web/bystander.js"), UNFORMATTED_JS);
+}
+
+#[test]
+fn contended_biome_file_gets_the_staged_fix_and_keeps_its_tree_copy() {
+    let dir = make_biome_repo("biomecontended");
+    write(&dir, "app.js", UNFORMATTED_JS);
+    sh(&dir, "git", &["add", "app.js"]);
+    let wip = format!("{UNFORMATTED_JS}const wip = 1;\n");
+    write(&dir, "app.js", &wip);
+    run_hook(&dir, &[]);
+    assert_eq!(staged_blob(&dir, "app.js"), FORMATTED_JS);
+    assert_eq!(read(&dir, "app.js"), wip, "the WIP tree copy must survive");
+}
+
+#[test]
+fn repo_without_a_biome_config_is_untouched_by_biome() {
+    let dir = make_repo("nobiome");
+    write(&dir, "app.js", UNFORMATTED_JS);
+    sh(&dir, "git", &["add", "app.js"]);
+    run_hook(&dir, &[]);
+    assert_eq!(staged_blob(&dir, "app.js"), UNFORMATTED_JS);
+}
+
+#[test]
+fn biome_other_than_the_pinned_version_formats_nothing() {
+    let dir = init_repo("biomepin");
+    write(
+        &dir,
+        "biome.json",
+        "{ \"$schema\": \"https://biomejs.dev/schemas/0.0.1/schema.json\" }\n",
+    );
+    sh(&dir, "git", &["add", "-A"]);
+    sh(&dir, "git", &["commit", "-qm", "init"]);
+    write(&dir, "app.js", UNFORMATTED_JS);
+    sh(&dir, "git", &["add", "app.js"]);
+    let err = run_hook(&dir, &[]);
+    assert!(
+        err.contains("is not the 0.0.1 that biome.json pins"),
+        "{err}"
+    );
+    assert_eq!(staged_blob(&dir, "app.js"), UNFORMATTED_JS);
+}
+
+#[test]
+fn biome_failure_is_warned_and_a_declined_file_is_not() {
+    let dir = make_biome_repo("biomebroken");
+    let page = "<div><p>x</p></div>\n";
+    write(&dir, "broken.js", "const a = {\n");
+    write(&dir, "page.html", page);
+    sh(&dir, "git", &["add", "broken.js", "page.html"]);
+    let err = run_hook(&dir, &[]);
+    assert!(err.contains("could not format staged broken.js"), "{err}");
+    assert!(
+        !err.contains("page.html"),
+        "HTML's formatter is off by default, which is no failure: {err}"
+    );
+    assert_eq!(staged_blob(&dir, "page.html"), page);
+}
+
+#[cfg(unix)]
+#[test]
+fn staged_symlink_is_not_formatted() {
+    let dir = make_biome_repo("biomelink");
+    write(&dir, "AGENTS.md", "# Agents\n");
+    std::os::unix::fs::symlink("AGENTS.md", dir.join("CLAUDE.md")).unwrap();
+    sh(&dir, "git", &["add", "-A"]);
+    run_hook(&dir, &[]);
+    assert_eq!(staged_blob(&dir, "CLAUDE.md"), "AGENTS.md");
 }
