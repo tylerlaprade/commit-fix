@@ -599,6 +599,23 @@ fn biome_other_than_the_pinned_version_formats_nothing() {
 }
 
 #[test]
+fn biome_formats_under_the_latest_schema() {
+    let dir = init_repo("biomelatest");
+    write(
+        &dir,
+        "biome.json",
+        "{ \"$schema\": \"https://biomejs.dev/schemas/latest/schema.json\" }\n",
+    );
+    sh(&dir, "git", &["add", "-A"]);
+    sh(&dir, "git", &["commit", "-qm", "init"]);
+    write(&dir, "app.js", UNFORMATTED_JS);
+    sh(&dir, "git", &["add", "app.js"]);
+    let err = run_hook(&dir, &[]);
+    assert!(!err.contains("pins"), "{err}");
+    assert_eq!(staged_blob(&dir, "app.js"), FORMATTED_JS);
+}
+
+#[test]
 fn biome_failure_is_warned_and_a_declined_file_is_not() {
     let dir = make_biome_repo("biomebroken");
     let page = "<div><p>x</p></div>\n";

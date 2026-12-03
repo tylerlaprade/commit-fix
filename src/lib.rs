@@ -762,7 +762,7 @@ fn pinned_biome_version(config: &str) -> Option<String> {
     let (_, rest) = text.split_once("biomejs.dev/schemas/")?;
     rest.split('/')
         .next()
-        .filter(|version| !version.is_empty())
+        .filter(|version| !version.is_empty() && *version != "latest")
         .map(String::from)
 }
 
@@ -833,13 +833,13 @@ fn biome_fix(config: &str, staged_names: &[String]) {
         warn("biome is not installed; staged files were not formatted (CI may fail)");
         return;
     };
-    if let Some(pinned) = pinned_biome_version(config) {
-        if pinned != version {
-            warn(&format!(
-                "biome {version} is not the {pinned} that {config} pins; staged files were not formatted (CI may fail)"
-            ));
-            return;
-        }
+    if let Some(pinned) = pinned_biome_version(config)
+        && pinned != version
+    {
+        warn(&format!(
+            "biome {version} is not the {pinned} that {config} pins; staged files were not formatted (CI may fail)"
+        ));
+        return;
     }
     // Biome 2.6.9 applies a config's `files.includes` exclusions to a stdin
     // path only when that path exists on disk, so a staged file missing from

@@ -40,9 +40,10 @@ On every commit:
    fix is Biome's formatting of the file's own staged content, and the
    working copy follows only when it still equals that content. Only staged
    files are touched, and the config's own includes and ignores decide the
-   rest. The `biome` on your PATH must be the version the config's
-   `$schema` URL names, so the commit is formatted as CI will check it;
-   any other version skips the pass with a warning naming both.
+   rest. When the config's `$schema` URL names a version, the `biome` on
+   your PATH must be that version, so the commit is formatted as CI will
+   check it; any other version skips the pass with a warning naming both.
+   A `latest` schema URL names no version.
 
 It **never blocks a commit**. Anything that fails — cargo missing, code that
 doesn't compile, a lock it can't fix — degrades to a `commit-fix WARN` line
