@@ -146,27 +146,7 @@ fn pathspec_commit_gets_fixed() {
     // A real `git commit <path>` with the binary installed as the real
     // pre-commit hook, so git's temp-index reconciliation is exercised.
     let dir = make_repo("pathspec");
-    let hooks = dir.join("hookdir");
-    std::fs::create_dir_all(&hooks).unwrap();
-    std::fs::write(
-        hooks.join("pre-commit"),
-        format!("#!/bin/sh\n{BIN}\nexit 0\n"),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(
-            hooks.join("pre-commit"),
-            std::fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
-    }
-    sh(
-        &dir,
-        "git",
-        &["config", "core.hooksPath", &hooks.to_string_lossy()],
-    );
+    std::fs::copy(BIN, dir.join(".git/hooks/pre-commit")).unwrap();
     write(&dir, "src/lib.rs", UNFORMATTED);
     sh(&dir, "git", &["commit", "-qm", "pathspec", "src/lib.rs"]);
     assert_eq!(
@@ -174,12 +154,9 @@ fn pathspec_commit_gets_fixed() {
         FIXED,
         "pathspec commit must ship the fixes"
     );
-    // Git re-stages the pathspec file's PRE-hook bytes after the commit, so
-    // the file is left MM (index = unfixed bytes, tree = cargo-fmt'd). The
-    // next hook run re-formats that blob, collapsing the difference.
     assert_eq!(
         git(&dir, &["status", "--porcelain", "--", "src/lib.rs"]),
-        "MM src/lib.rs\n"
+        ""
     );
 }
 
@@ -640,4 +617,36 @@ fn staged_symlink_is_not_formatted() {
     sh(&dir, "git", &["add", "-A"]);
     run_hook(&dir, &[]);
     assert_eq!(staged_blob(&dir, "CLAUDE.md"), "AGENTS.md");
+}
+
+#[test]
+fn only_keeps_formatted_entries_in_both_indexes() {
+    let dir = make_biome_repo("only");
+    write(&dir, "app.js", "const x = 1;\n");
+    write(&dir, "notes.md", "before\n");
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "base"]);
+    std::fs::copy(BIN, dir.join(".git/hooks/pre-commit")).unwrap();
+    write(&dir, "app.js", UNFORMATTED_JS);
+    write(&dir, "notes.md", UNFORMATTED_MD);
+    git(
+        &dir,
+        &[
+            "commit", "-qm", "only", "--only", "--", "app.js", "notes.md",
+        ],
+    );
+    assert_eq!(git(&dir, &["show", "HEAD:app.js"]), FORMATTED_JS);
+    assert_eq!(read(&dir, "notes.md"), FORMATTED_MD);
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+    write(&dir, "other", "staged");
+    git(&dir, &["add", "other"]);
+    write(&dir, "other", "unstaged");
+    write(&dir, "app.js", "const   y=2\n");
+    git(
+        &dir,
+        &["commit", "--amend", "--no-edit", "--only", "--", "app.js"],
+    );
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "AM other\n");
+    assert_eq!(staged_blob(&dir, "other"), "staged");
+    assert_eq!(read(&dir, "other"), "unstaged");
 }

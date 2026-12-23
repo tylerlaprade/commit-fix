@@ -53,14 +53,6 @@
 //!   follows only while it still equals that blob. The `biome` on PATH must
 //!   be the version the config's `$schema` names, or the pass is skipped
 //!   with a warning.
-//!
-//! Partial commits (`git commit <paths>`): git runs the hook against a
-//! throwaway next-index holding only the pathspec files, then re-stages
-//! those files' pre-hook bytes afterward. Staged-file fixes therefore land
-//! in the commit; ride-along and lock staging are suppressed (they would
-//! survive only as index reversals). The pathspec files themselves are
-//! left `MM` — real index holding the unfixed pre-hook bytes — which the
-//! next hook run re-fixes, collapsing the difference.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
@@ -128,6 +120,16 @@ fn index_mode(path: &str) -> String {
         .unwrap_or_else(|| "100644".to_string())
 }
 
+fn partial_commit_index() -> Option<PathBuf> {
+    let index = PathBuf::from(std::env::var_os("GIT_INDEX_FILE")?);
+    let name = index.file_name()?.to_str()?;
+    name.strip_prefix("next-index-")?
+        .strip_suffix(".lock")?
+        .parse::<u32>()
+        .ok()?;
+    Some(index.with_file_name("index.lock"))
+}
+
 /// Stage exact bytes for a path without re-reading the worktree: write the
 /// blob to the object store, then point the index at it. A concurrent
 /// worktree write cannot change what gets committed.
@@ -156,11 +158,18 @@ fn stage_bytes(path: &str, bytes: &[u8]) -> bool {
     // Another process's momentary `git add` holds the index lock; retry a
     // few times before giving the fix up as a warning.
     for attempt in 0..5 {
-        if status_ok(
-            "git",
-            &["update-index", "--add", "--cacheinfo", &spec],
-            None,
-        ) {
+        let args = ["update-index", "--add", "--cacheinfo", &spec];
+        if status_ok("git", &args, None) {
+            if let Some(index) = partial_commit_index()
+                && !(index.is_file()
+                    && Command::new("git")
+                        .env("GIT_INDEX_FILE", index)
+                        .args(args)
+                        .status()
+                        .is_ok_and(|status| status.success()))
+            {
+                warn(&format!("could not update the pending index for {path}"));
+            }
             return true;
         }
         if attempt < 4 {
@@ -917,11 +926,7 @@ pub fn run() {
     // Partial commit (`git commit <pathspec>`): the throwaway next-index
     // means only fixes to the staged (pathspec) files survive into the
     // commit; anything else staged here would linger as an index reversal.
-    let pathspec_mode = std::env::var("GIT_INDEX_FILE").is_ok_and(|f| {
-        Path::new(&f)
-            .file_name()
-            .is_some_and(|n| n.to_string_lossy().starts_with("next-index-"))
-    });
+    let pathspec_mode = partial_commit_index().is_some();
 
     // Nothing staged (message-only amend etc.)? A failure here means no HEAD
     // yet (initial commit) — proceed in that case.
