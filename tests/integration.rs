@@ -119,26 +119,72 @@ fn never_stages_preexisting_wip() {
 }
 
 #[test]
-fn purity_gate_rejects_foreign_content() {
-    let dir = make_repo("gate");
+fn unfinished_edits_stay_as_they_were_typed() {
+    let dir = make_repo("typed");
+    write(&dir, "src/lib.rs", "mod other;\n");
+    write(&dir, "src/other.rs", "pub fn committed() {}\n");
+    sh(&dir, "git", &["add", "-A"]);
+    sh(&dir, "git", &["commit", "-qm", "add other"]);
+    let staged = format!("mod other;\n{UNFORMATTED}");
+    write(&dir, "src/lib.rs", &staged);
+    sh(&dir, "git", &["add", "src/lib.rs"]);
+    let wip_on_staged = format!("{staged}pub fn half( ) {{}}\n");
+    let wip = "pub fn committed( ) {}\n";
+    write(&dir, "src/lib.rs", &wip_on_staged);
+    write(&dir, "src/other.rs", wip);
+    run_hook(&dir, &[]);
+    assert_eq!(read(&dir, "src/lib.rs"), wip_on_staged);
+    assert_eq!(read(&dir, "src/other.rs"), wip);
+}
+
+#[test]
+fn an_edit_saved_while_rustfmt_runs_is_kept() {
+    let dir = make_repo("midrun");
+    write(&dir, "src/other.rs", UNFORMATTED);
+    sh(&dir, "git", &["add", "-A"]);
+    sh(&dir, "git", &["commit", "-qm", "add other"]);
     write(&dir, "src/lib.rs", UNFORMATTED);
     sh(&dir, "git", &["add", "src/lib.rs"]);
-    // The gate compares worktree bytes to rustfmt(indexed blob); test both
-    // sides from a subprocess-free context by chdir (sole cwd-touching test).
-    let prev = std::env::current_dir().unwrap();
-    std::env::set_current_dir(&dir).unwrap();
-    write(&dir, "src/lib.rs", FORMATTED);
-    assert!(commit_fix::is_pure_fmt("src/lib.rs", "2021"));
-    write(
-        &dir,
-        "src/lib.rs",
-        &format!("{FORMATTED}pub fn foreign() {{}}\n"),
+    let real = String::from_utf8(sh(&dir, "sh", &["-c", "command -v rustfmt"]).stdout).unwrap();
+    let bin = dir.join(".git/editing-rustfmt");
+    std::fs::create_dir_all(&bin).unwrap();
+    let editing = bin.join("rustfmt");
+    let script = format!(
+        "#!/bin/sh\nfor f in lib other; do echo '// saved' >> '{}'/src/$f.rs; done\nexec '{}' \"$@\"\n",
+        dir.display(),
+        real.trim()
     );
-    assert!(
-        !commit_fix::is_pure_fmt("src/lib.rs", "2021"),
-        "foreign content must never pass the gate"
-    );
-    std::env::set_current_dir(prev).unwrap();
+    std::fs::write(&editing, script).unwrap();
+    sh(&dir, "chmod", &["+x", editing.to_str().unwrap()]);
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+    run_hook(&dir, &[("PATH", &path)]);
+    for file in ["src/lib.rs", "src/other.rs"] {
+        let tree = read(&dir, file);
+        assert!(
+            tree.starts_with(&format!("{UNFORMATTED}// saved\n")),
+            "{file}: {tree}"
+        );
+    }
+    assert_eq!(staged_blob(&dir, "src/lib.rs"), FORMATTED);
+    assert_eq!(staged_blob(&dir, "src/other.rs"), UNFORMATTED);
+}
+
+#[test]
+fn an_unedited_file_is_formatted_into_a_whole_commit_only() {
+    let dir = make_repo("rides");
+    std::fs::copy(BIN, dir.join(".git/hooks/pre-commit")).unwrap();
+    write(&dir, "notes.txt", "one\n");
+    write(&dir, "src/other.rs", UNFORMATTED);
+    sh(&dir, "git", &["add", "-A"]);
+    sh(&dir, "git", &["commit", "-qm", "add other", "--no-verify"]);
+    write(&dir, "notes.txt", "two\n");
+    sh(&dir, "git", &["commit", "-qm", "partial", "notes.txt"]);
+    assert_eq!(read(&dir, "src/other.rs"), UNFORMATTED);
+    write(&dir, "notes.txt", "three\n");
+    sh(&dir, "git", &["add", "notes.txt"]);
+    sh(&dir, "git", &["commit", "-qm", "whole"]);
+    assert_eq!(git(&dir, &["show", "HEAD:src/other.rs"]), FORMATTED);
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
 }
 
 #[test]

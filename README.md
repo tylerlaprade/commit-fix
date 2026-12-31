@@ -46,8 +46,8 @@ belong to a workspace there.
 ## What it does
 
 - **Formats Rust.** Every `.rs` file in the commit is formatted with `rustfmt`.
-  It also formats the other `.rs` files in the repository where they are,
-  including ones you're editing.
+  So are the repository's other `.rs` files, unless you're editing them or you
+  committed only certain files with `git commit <paths>`.
 - **Applies Clippy's fixes** in the packages you changed. If a fix breaks the
   build, commit-fix puts the file back and tells you. Clippy's other warnings
   about the files you're committing are summed up in one line.

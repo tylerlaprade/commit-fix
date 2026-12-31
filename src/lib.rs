@@ -17,11 +17,9 @@
 //!   fix is rustfmt of the file's own indexed blob, a pure function of the
 //!   commit's content, so worktree contention is irrelevant to it. A
 //!   contended worktree copy is simply left alone (states converge when
-//!   its session commits). The tree is also formatted repo-wide — one
-//!   rustfmt per tracked file, so a single unparseable mid-edit file never
-//!   blocks the rest — and clean unstaged files whose only change is that
-//!   formatting ride along, gated on being byte-identical to rustfmt of
-//!   their blob.
+//!   its session commits). Tracked files nobody has edited are formatted
+//!   too, one rustfmt each, and ride along. A partial commit formats only
+//!   its own files.
 //! - Clippy runs whenever the commit stages Rust code or a manifest:
 //!   `cargo clippy --message-format=json -p <package>` for each package that
 //!   owns a staged file, in the real tree, reusing
@@ -215,19 +213,17 @@ fn rustfmt(bytes: &[u8], edition: &str) -> Option<Vec<u8>> {
     out.status.success().then_some(out.stdout)
 }
 
-/// The validated pure-formatting bytes for `path`: rustfmt of the indexed
-/// blob, but only when the working copy already equals them.
-fn pure_fmt_bytes(path: &str, edition: &str) -> Option<Vec<u8>> {
-    let blob = index_blob(path)?;
-    let want = rustfmt(&blob, edition)?;
-    (std::fs::read(path).ok()? == want).then_some(want)
+fn replace_unless_edited(path: &str, known: &[u8], new: &[u8]) -> bool {
+    std::fs::read(path).is_ok_and(|now| now == known) && std::fs::write(path, new).is_ok()
 }
 
-/// True when the working copy of `path` is exactly rustfmt of its indexed
-/// blob — i.e. the on-disk change is provably pure formatting.
-#[must_use]
-pub fn is_pure_fmt(path: &str, edition: &str) -> bool {
-    pure_fmt_bytes(path, edition).is_some()
+fn format_unedited(path: &str, edition: &str) -> Option<Vec<u8>> {
+    let tree = std::fs::read(path).ok()?;
+    let formatted = rustfmt(&tree, edition)?;
+    (formatted != tree
+        && index_blob(path)? == tree
+        && replace_unless_edited(path, &tree, &formatted))
+    .then_some(formatted)
 }
 
 /// True for a `[workspace]` table header, tolerating inner whitespace and a
@@ -572,7 +568,7 @@ fn clippy_fix(
         if fixed == code.as_bytes() {
             continue;
         }
-        if std::fs::write(&file, &fixed).is_ok() {
+        if replace_unless_edited(&file, code.as_bytes(), &fixed) {
             applied.push(AppliedFix {
                 file,
                 original: code.into_bytes(),
@@ -598,9 +594,7 @@ struct AppliedFix {
 
 /// Puts a fixed file back as it was, unless someone edited it since the fix.
 fn back_out(fix: &AppliedFix) {
-    if std::fs::read(&fix.file).is_ok_and(|now| now == fix.fixed) {
-        let _ = std::fs::write(&fix.file, &fix.original);
-    }
+    replace_unless_edited(&fix.file, &fix.fixed, &fix.original);
 }
 
 /// The compile errors a rerun of the clippy pass reports, each with the
@@ -894,9 +888,7 @@ fn biome_fix(config: &str, staged_names: &[String]) {
         if formatted == fix.blob || !stage_bytes(&fix.file, &formatted) {
             continue;
         }
-        if std::fs::read(&fix.file).is_ok_and(|tree| tree == fix.blob) {
-            let _ = std::fs::write(&fix.file, &formatted);
-        }
+        replace_unless_edited(&fix.file, &fix.blob, &formatted);
         staged.push(fix.file);
     }
     if !staged.is_empty() {
@@ -962,27 +954,6 @@ fn fix_rust(repo_root: &Path, staged_names: &[String], pathspec_mode: bool) {
 
     let staged_set: HashSet<&str> = staged_names.iter().map(String::as_str).collect();
 
-    // Tree-wide format, one rustfmt per tracked file (parallelized).
-    // Deliberately not `cargo fmt`: that is all-or-nothing, so one
-    // unparseable mid-edit file anywhere would kill formatting for the
-    // whole tree. Per file, broken ones stay as they are (the staged pass
-    // warns for anything actually being committed).
-    let all_rs = git_paths(&["ls-files", "-z", "--", "*.rs"]).unwrap_or_default();
-    std::thread::scope(|scope| {
-        for chunk in all_rs.chunks(all_rs.len().div_ceil(8).max(1)) {
-            let edition = &edition;
-            scope.spawn(move || {
-                for f in chunk {
-                    let _ = status_ok("rustfmt", &["--edition", edition, f], None);
-                }
-            });
-        }
-    });
-
-    // Staged .rs files are fixed unconditionally: the staged bytes are
-    // rustfmt of each file's own indexed blob — a pure function of the
-    // commit's content — so worktree contention is irrelevant here. This
-    // needs no working `cargo fmt` either; rustfmt alone suffices.
     let mut staged = Vec::new();
     for f in staged_names.iter().filter(|p| is_rust_source(p)) {
         let Some(blob) = index_blob(f) else {
@@ -993,21 +964,36 @@ fn fix_rust(repo_root: &Path, staged_names: &[String], pathspec_mode: bool) {
             continue;
         };
         if want != blob && stage_bytes(f, &want) {
+            replace_unless_edited(f, &blob, &want);
             staged.push(f.clone());
         }
     }
 
-    // Ride-along cleanup of unstaged files: only provably-pure formatting
-    // changes on files nobody was editing, and never in pathspec mode
-    // (git would keep them only as index reversals).
     if !pathspec_mode {
-        for f in git_paths(&["diff", "--name-only", "-z", "--", "*.rs"]).unwrap_or_default() {
-            if staged_set.contains(f.as_str()) || pre_wip.contains(&f) {
-                continue;
+        let bystanders: Vec<String> = git_paths(&["ls-files", "-z", "--", "*.rs"])
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|f| !staged_set.contains(f.as_str()) && !pre_wip.contains(f))
+            .collect();
+        let mut formatted = Vec::new();
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = bystanders
+                .chunks(bystanders.len().div_ceil(8).max(1))
+                .map(|chunk| {
+                    let edition = &edition;
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .filter_map(|f| Some((f.clone(), format_unedited(f, edition)?)))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for worker in workers {
+                formatted.extend(worker.join().unwrap_or_default());
             }
-            let Some(want) = pure_fmt_bytes(&f, &edition) else {
-                continue;
-            };
+        });
+        for (f, want) in formatted {
             if stage_bytes(&f, &want) {
                 staged.push(f);
             }

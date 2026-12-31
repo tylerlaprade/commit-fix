@@ -6,10 +6,9 @@ On every commit:
 
 1. Every staged `.rs` file is reformatted **into the commit in flight**,
    unconditionally — the fix is rustfmt of the file's own staged content, so
-   nothing happening in the working tree can block it. The tree is also
-   formatted repo-wide, one rustfmt per tracked file (so one unparseable
-   mid-edit file never blocks the rest), and clean unstaged files whose only
-   change is that formatting ride along into the commit.
+   nothing happening in the working tree can block it. Your working copy gets
+   the same formatting only if it still matches what you staged. Tracked `.rs`
+   files that nobody has edited are formatted too, and go into the commit.
 2. If the commit stages Rust code or a manifest, runs `cargo clippy` on each
    package that owns a staged file, in diagnostic mode (no scratch build —
    it reuses your warm target dir) and applies machine-applicable fixes crate-wide via
@@ -53,19 +52,20 @@ never stashes, and never lets a change it isn't sure of into a commit:
   the worktree is never re-read at stage time, so a concurrent write cannot
   change what gets committed, no matter when it lands.
 - Staged-file fmt and lock fixes are pure functions of the commit's own
-  content, so they apply even when another session is editing the same file;
-  the working copy is formatted where it is, and its unfinished edits stay out
-  of the commit.
-- A ride-along fix (an unstaged file swept into the commit) qualifies only
-  when nobody was editing it and its working copy is byte-identical to
-  rustfmt of its blob. A clippy fix applies only when the working copy still
+  content, so they apply even when another session is editing the same file.
+- A file with unfinished edits is never rewritten. commit-fix reads the file
+  again just before writing a fix, and leaves it alone if it has changed since
+  the fix was worked out.
+- A file you didn't stage is formatted into the commit only when it has no edits
+  of its own. A clippy fix applies only when the working copy still
   equals the blob its diagnostics were computed against — the one
   best-effort fixer, since its byte offsets are meaningless against any
   other content. A contended file in the commit itself gets a named
   warning; contended bystanders are passed over silently.
-- Partial commits (`git commit <paths>`) get their staged files fixed in the
-  commit; ride-along and lock staging are suppressed there (git's throwaway
-  `next-index` would keep them only as index reversals).
+- Partial commits (`git commit <paths>`) get their own files fixed in the
+  commit, and commit-fix formats or fixes no others. `Cargo.lock` is updated
+  there only if you're committing it. (Git's throwaway `next-index` would keep
+  anything else only as an index reversal.)
 
 ## Choosing lint rules
 
