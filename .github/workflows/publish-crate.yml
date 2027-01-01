@@ -1,6 +1,7 @@
 name: Publish to crates.io
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -8,7 +9,25 @@ on:
 permissions: {}
 
 jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+      - run: cargo test --locked
+
   publish:
+    needs: test
+    if: ${{ github.ref_type == 'tag' }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
