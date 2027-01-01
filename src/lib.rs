@@ -640,7 +640,7 @@ impl Scratch {
 
     fn resolve(&self) -> Result<(), String> {
         let out = Command::new("cargo")
-            .args(["metadata", "--format-version", "1"])
+            .args(["metadata", "--format-version", "1", "--color", "never"])
             .current_dir(self.self_dir())
             .output()
             .map_err(|error| error.to_string())?;

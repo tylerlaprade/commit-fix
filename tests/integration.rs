@@ -93,7 +93,9 @@ fn make_repo(name: &str) -> PathBuf {
 /// Runs the hook and returns what it printed to stderr.
 fn run_hook(dir: &Path, envs: &[(&str, &str)]) -> String {
     let mut c = command(BIN);
-    c.current_dir(dir).env_remove("GIT_INDEX_FILE");
+    c.current_dir(dir)
+        .env("CARGO_TERM_COLOR", "always")
+        .env_remove("GIT_INDEX_FILE");
     for (k, v) in envs {
         c.env(k, v);
     }
