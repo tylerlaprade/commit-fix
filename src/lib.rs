@@ -18,8 +18,8 @@
 //!   commit's content, so worktree contention is irrelevant to it. A
 //!   contended worktree copy is simply left alone (states converge when
 //!   its session commits). Tracked files nobody has edited are formatted
-//!   too, one rustfmt each, and ride along. A partial commit formats only
-//!   its own files.
+//!   too, and ride along. Each file follows the rustfmt settings nearest to
+//!   it. A partial commit formats only its own files.
 //! - Clippy runs whenever the commit stages Rust code or a manifest:
 //!   `cargo clippy --message-format=json -p <package>` for each package that
 //!   owns a staged file, in the real tree, reusing
@@ -41,8 +41,9 @@
 //!   compiles the working tree rather than the commit and an unchecked
 //!   commit must never pass for a checked one.
 //! - A commit that changes Cargo.toml gets Cargo.lock freshened and
-//!   staged. Non-workspace repos are resolved in a scratch export with
-//!   `path = "../x"` dependencies as flat siblings — a repo checked out
+//!   staged, unless git ignores the lock. It is resolved in a scratch
+//!   export of the commit, so nobody's uncommitted dependency gets in, with
+//!   its submodules and the repos its `../` paths reach — a repo checked out
 //!   inside an umbrella workspace would otherwise resolve the umbrella's
 //!   lock instead of its own (the one its standalone CI uses).
 //! - A repo with a Biome config at its root gets each staged file in a
@@ -52,9 +53,10 @@
 //!   be the version the config's `$schema` names, or the pass is skipped
 //!   with a warning.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs::File;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 fn warn(msg: &str) {
@@ -131,7 +133,7 @@ fn partial_commit_index() -> Option<PathBuf> {
 /// Stage exact bytes for a path without re-reading the worktree: write the
 /// blob to the object store, then point the index at it. A concurrent
 /// worktree write cannot change what gets committed.
-fn stage_bytes(path: &str, bytes: &[u8]) -> bool {
+fn stage_bytes(path: &str, from: Option<&[u8]>, bytes: &[u8]) -> bool {
     let Ok(mut child) = Command::new("git")
         .args(["hash-object", "-w", "--stdin"])
         .stdin(Stdio::piped())
@@ -156,6 +158,13 @@ fn stage_bytes(path: &str, bytes: &[u8]) -> bool {
     // Another process's momentary `git add` holds the index lock; retry a
     // few times before giving the fix up as a warning.
     for attempt in 0..5 {
+        let staged = index_blob(path);
+        if staged.as_deref() != from && staged.as_deref() != Some(bytes) {
+            warn(&format!(
+                "fix for {path} skipped: it was staged again during this commit"
+            ));
+            return false;
+        }
         let args = ["update-index", "--add", "--cacheinfo", &spec];
         if status_ok("git", &args, None) {
             if let Some(index) = partial_commit_index()
@@ -178,31 +187,53 @@ fn stage_bytes(path: &str, bytes: &[u8]) -> bool {
     false
 }
 
-/// Edition from a literal `edition = "NNNN"`; workspace-inherited or dotted
-/// forms fall through to a default that only affects whether a fix can be
-/// staged (a mismatch fails the purity gate — safe), never what is staged.
-fn manifest_edition(dir: &Path) -> String {
-    std::fs::read_to_string(dir.join("Cargo.toml"))
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| {
-                let rest = l
-                    .trim()
-                    .strip_prefix("edition")?
-                    .trim_start()
-                    .strip_prefix('=')?;
-                let val = rest.trim().trim_matches('"');
-                (!val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()))
-                    .then(|| val.to_string())
-            })
+fn manifest_edition(folder: &Path) -> Option<String> {
+    std::fs::read_to_string(folder.join("Cargo.toml"))
+        .ok()?
+        .lines()
+        .find_map(|line| {
+            let stated = line
+                .split('#')
+                .next()?
+                .trim()
+                .strip_prefix("edition")?
+                .trim_start()
+                .strip_prefix('=')?
+                .trim()
+                .trim_matches('"');
+            (!stated.is_empty() && stated.bytes().all(|byte| byte.is_ascii_digit()))
+                .then(|| stated.to_string())
         })
-        .unwrap_or_else(|| "2024".to_string())
+}
+
+#[derive(Default)]
+struct Editions(HashMap<PathBuf, Option<String>>);
+
+impl Editions {
+    fn of(&mut self, path: &str) -> String {
+        Path::new(path)
+            .ancestors()
+            .skip(1)
+            .find_map(|folder| {
+                self.0
+                    .entry(folder.to_path_buf())
+                    .or_insert_with(|| manifest_edition(folder))
+                    .clone()
+            })
+            .unwrap_or_else(|| "2024".to_string())
+    }
 }
 
 /// rustfmt applied to bytes; None if rustfmt failed (e.g. edition mismatch).
-fn rustfmt(bytes: &[u8], edition: &str) -> Option<Vec<u8>> {
+fn rustfmt(path: &str, bytes: &[u8], edition: &str) -> Option<Vec<u8>> {
+    let folder = Path::new(path)
+        .ancestors()
+        .skip(1)
+        .find(|folder| folder.is_dir())
+        .unwrap_or(Path::new("."));
     let mut child = Command::new("rustfmt")
         .args(["--edition", edition, "--emit", "stdout"])
+        .current_dir(folder)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -217,116 +248,422 @@ fn replace_unless_edited(path: &str, known: &[u8], new: &[u8]) -> bool {
     std::fs::read(path).is_ok_and(|now| now == known) && std::fs::write(path, new).is_ok()
 }
 
-fn format_unedited(path: &str, edition: &str) -> Option<Vec<u8>> {
+fn create(path: &str, new: &[u8]) -> bool {
+    File::create_new(path).is_ok_and(|mut file| file.write_all(new).is_ok())
+}
+
+fn unformatted(files: &[String], edition: &str) -> HashSet<PathBuf> {
+    Command::new("rustfmt")
+        .args(["--edition", edition, "--check", "-l", "--"])
+        .args(files)
+        .stderr(Stdio::null())
+        .output()
+        .map_or_default(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .map(PathBuf::from)
+                .collect()
+        })
+}
+
+fn format_unedited(path: &str, edition: &str) -> Option<(Vec<u8>, Vec<u8>)> {
     let tree = std::fs::read(path).ok()?;
-    let formatted = rustfmt(&tree, edition)?;
+    let formatted = rustfmt(path, &tree, edition)?;
     (formatted != tree
         && index_blob(path)? == tree
         && replace_unless_edited(path, &tree, &formatted))
-    .then_some(formatted)
+    .then_some((tree, formatted))
 }
 
-/// True for a `[workspace]` table header, tolerating inner whitespace and a
-/// trailing comment.
-fn is_workspace_header(line: &str) -> bool {
-    let l = line.split('#').next().unwrap_or("");
-    let compact: String = l.chars().filter(|c| !c.is_whitespace()).collect();
-    compact == "[workspace]"
-}
-
-/// `path = "../x"` dependency names from a manifest: inline-table deps and
-/// `path` keys in multi-line dependency tables.
-fn sibling_deps(manifest_dir: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(manifest_dir.join("Cargo.toml")) else {
-        return Vec::new();
-    };
-    let mut deps: Vec<String> = text
-        .lines()
-        .filter_map(|l| {
-            let l = l.split('#').next().unwrap_or("");
-            let (key, rest) = l.split_once('=')?;
-            let key = key.trim();
-            let is_path_key = key.rsplit('.').next() == Some("path");
-            let inline = rest.contains("path");
-            if !is_path_key && !inline {
-                return None;
+fn folders_outside(root: &Path, exported: &Path) -> Vec<PathBuf> {
+    let mut folders = Vec::new();
+    let mut pending = vec![(root.to_path_buf(), exported.to_path_buf())];
+    while let Some((real, copy)) = pending.pop() {
+        for entry in std::fs::read_dir(&copy).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push((real.join(entry.file_name()), entry.path()));
             }
-            let (_, after) = rest.split_once("\"../")?;
-            let name = after.split('"').next()?;
-            (!name.is_empty() && !name.contains('/')).then(|| name.to_string())
+        }
+        let manifest = std::fs::read_to_string(copy.join("Cargo.toml")).unwrap_or_default();
+        folders.extend(
+            manifest
+                .lines()
+                .filter_map(|line| line.split('#').next())
+                .flat_map(|line| line.split('"').skip(1).step_by(2))
+                .filter(|quoted| quoted.split('/').any(|part| part == ".."))
+                .map(|relative| without_dots(&real.join(relative)))
+                .filter(|folder| !folder.starts_with(root)),
+        );
+    }
+    folders
+}
+
+fn without_dots(path: &Path) -> PathBuf {
+    let mut plain = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::ParentDir => {
+                plain.pop();
+            }
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => plain.push(part),
+        }
+    }
+    plain
+}
+
+fn git_in(repo: &Path) -> Command {
+    let mut git = Command::new("git");
+    git.arg("-C").arg(repo);
+    for inherited in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX"] {
+        git.env_remove(inherited);
+    }
+    git
+}
+
+fn hook_git(repo: Option<&Path>) -> Command {
+    repo.map_or_else(|| Command::new("git"), git_in)
+}
+
+fn cargo_reads(path: &str) -> bool {
+    [
+        "Cargo.toml",
+        "Cargo.lock",
+        ".cargo-checksum.json",
+        "rust-toolchain",
+        "rust-toolchain.toml",
+    ]
+    .iter()
+    .any(|name| is_named(path, name))
+        || is_cargo_setting(path)
+}
+
+fn is_cargo_setting(path: &str) -> bool {
+    path.split('/').any(|folder| folder == ".cargo")
+}
+
+struct Entry {
+    mode: String,
+    id: String,
+}
+
+impl Entry {
+    fn is_link(&self) -> bool {
+        self.mode == "120000"
+    }
+
+    fn write(&self, blob: &[u8], file: &Path) -> std::io::Result<()> {
+        if self.is_link() {
+            return link(blob, file);
+        }
+        std::fs::write(file, blob)?;
+        if self.mode == "100755" {
+            make_executable(file)?;
+        }
+        Ok(())
+    }
+
+    fn names(&self, path: &str, setting: Option<&str>, blob: &[u8]) -> Vec<Wanted> {
+        let text = String::from_utf8_lossy(blob);
+        if self.is_link() {
+            return vec![Wanted {
+                path: beside(path, &text),
+                setting: setting.map(str::to_string),
+                linked: true,
+            }];
+        }
+        let Some(setting) = setting else {
+            return Vec::new();
+        };
+        let folder = beside(setting, "");
+        text.lines()
+            .flat_map(|line| line.split(['"', '\'']))
+            .flat_map(|name| {
+                [
+                    Wanted {
+                        path: beside(setting, name),
+                        setting: Some(setting.to_string()),
+                        linked: false,
+                    },
+                    Wanted {
+                        path: beside(&folder, name),
+                        setting: None,
+                        linked: false,
+                    },
+                ]
+            })
+            .collect()
+    }
+}
+
+struct Wanted {
+    path: String,
+    setting: Option<String>,
+    linked: bool,
+}
+
+impl Wanted {
+    fn settings_inside(&self, entries: &HashMap<String, Entry>) -> Vec<Self> {
+        let Some(setting) = self.setting.as_deref().filter(|_| self.linked) else {
+            return Vec::new();
+        };
+        entries
+            .keys()
+            .filter_map(|path| {
+                let inside = path.strip_prefix(&self.path)?.strip_prefix('/')?;
+                Some(Self {
+                    path: path.clone(),
+                    setting: Some(format!("{setting}/{inside}")),
+                    linked: false,
+                })
+            })
+            .collect()
+    }
+}
+
+fn beside(path: &str, name: &str) -> String {
+    let folder = Path::new(path).parent().unwrap_or(Path::new(""));
+    without_dots(&folder.join(name))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn blobs(repo: Option<&Path>, ids: &[String]) -> Option<Vec<Vec<u8>>> {
+    let mut git = hook_git(repo)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut asked = git.stdin.take()?;
+    let list = ids.join("\n") + "\n";
+    let out = std::thread::scope(|scope| {
+        scope.spawn(move || asked.write_all(list.as_bytes()));
+        git.wait_with_output()
+    })
+    .ok()?;
+    let mut rest = out.stdout.as_slice();
+    ids.iter()
+        .map(|_| {
+            let start = rest.iter().position(|byte| *byte == b'\n')? + 1;
+            let header = std::str::from_utf8(&rest[..start]).ok()?;
+            let size: usize = header.trim_end().rsplit_once(" blob ")?.1.parse().ok()?;
+            let blob = rest.get(start..start + size)?.to_vec();
+            rest = rest.get(start + size + 1..)?;
+            Some(blob)
         })
-        .collect();
-    deps.sort();
-    deps.dedup();
-    deps
+        .collect()
 }
 
-/// Extract a git tree-ish into `dst` (git archive | tar -x).
-fn export_tree(repo: &Path, treeish: &str, dst: &Path) -> bool {
-    std::fs::create_dir_all(dst).is_ok()
-        && (|| {
-            let mut archive = Command::new("git")
-                .args(["-C", &repo.to_string_lossy(), "archive", treeish])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .ok()?;
-            let tar_in = archive.stdout.take()?;
-            let tar = Command::new("tar")
-                .args(["-x", "-C", &dst.to_string_lossy()])
-                .stdin(tar_in)
-                .status()
-                .ok();
-            let arch = archive.wait().ok()?;
-            (arch.success() && tar.is_some_and(|t| t.success())).then_some(())
-        })()
-        .is_some()
+#[cfg(unix)]
+fn link(target: &[u8], at: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    std::os::unix::fs::symlink(std::ffi::OsStr::from_bytes(target), at)
 }
 
-/// Ephemeral scratch mirroring a standalone CI checkout: the pending commit
-/// at <scratch>/self with the recursive ../ path-dep closure as flat
-/// siblings. Used only for lockfile resolution (cargo metadata — no build),
-/// so it lives for seconds and holds sources only.
+#[cfg(unix)]
+fn make_executable(file: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))
+}
+
+#[cfg(not(unix))]
+fn make_executable(_file: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn link(target: &[u8], at: &Path) -> std::io::Result<()> {
+    std::fs::write(at, target)
+}
+
+const RUNNING: &str = ".running";
+
+fn remove_abandoned_scratch(temp: &Path) {
+    for entry in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let folder = entry.path();
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("commit-fix-")
+            && File::open(folder.join(RUNNING)).is_ok_and(|running| running.try_lock().is_ok())
+        {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
+}
+
 struct Scratch {
     root: PathBuf,
+    repo_root: PathBuf,
+    _running: File,
 }
 
 impl Scratch {
-    fn build(repo_root: &Path) -> Option<Scratch> {
+    fn build(repo_root: &Path, lock: Option<&[u8]>) -> Option<Scratch> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()?
             .subsec_nanos();
-        let root = std::env::temp_dir().join(format!("commit-fix-{}-{nanos}", std::process::id()));
+        let temp = std::env::temp_dir();
+        remove_abandoned_scratch(&temp);
+        let root = temp.join(format!("commit-fix-{}-{nanos}", std::process::id()));
         std::fs::create_dir_all(&root).ok()?;
-        let scratch = Scratch { root };
+        let starting = root.join(".starting");
+        let running = File::create(&starting).ok()?;
+        if running.lock().is_ok() {
+            std::fs::rename(starting, root.join(RUNNING)).ok()?;
+        }
+        let scratch = Scratch {
+            root,
+            repo_root: repo_root.to_path_buf(),
+            _running: running,
+        };
 
         let tree = String::from_utf8_lossy(&output("git", &["write-tree"])?)
             .trim()
             .to_string();
-        if !export_tree(repo_root, &tree, &scratch.self_dir()) {
+        let exported = scratch.export(None, repo_root, &tree).is_some()
+            && lock.is_none_or(|lock| {
+                std::fs::write(scratch.self_dir().join("Cargo.lock"), lock).is_ok()
+            });
+        if !exported {
             warn("could not export the pending commit");
             return None;
         }
-        let parent = repo_root.parent()?;
-        let mut queue = sibling_deps(&scratch.self_dir());
+        let mut queue = folders_outside(repo_root, &scratch.self_dir());
         let mut seen = HashSet::new();
-        while let Some(dep) = queue.pop() {
-            if !seen.insert(dep.clone()) {
+        while let Some(folder) = queue.pop() {
+            if folder
+                .canonicalize()
+                .is_ok_and(|real| real.starts_with(repo_root))
+            {
                 continue;
             }
-            let dst = scratch.root.join(&dep);
-            if !export_tree(&parent.join(&dep), "HEAD", &dst) {
-                warn(&format!("could not export sibling dependency {dep}"));
-                return None;
+            let Some(inside) = git_in(&folder)
+                .args(["rev-parse", "--show-prefix"])
+                .output()
+                .ok()
+                .filter(|out| out.status.success())
+            else {
+                continue;
+            };
+            let inside = String::from_utf8_lossy(&inside.stdout).into_owned();
+            let depth = Path::new(inside.trim()).components().count();
+            let repo = folder
+                .ancestors()
+                .nth(depth)
+                .filter(|repo| !repo_root.starts_with(repo))
+                .unwrap_or(&folder)
+                .to_path_buf();
+            if seen.insert(repo.clone()) {
+                scratch.export(Some(&repo), &repo, "HEAD");
+                queue.extend(folders_outside(&repo, &scratch.copy_of(&repo)));
             }
-            queue.extend(sibling_deps(&dst));
         }
         Some(scratch)
     }
 
+    fn export(&self, repo: Option<&Path>, at: &Path, treeish: &str) -> Option<()> {
+        let real = at.canonicalize().ok()?;
+        let from_elsewhere = !real.starts_with(&self.repo_root);
+        let copy = self.copy_of(at);
+        std::fs::create_dir_all(&copy).ok()?;
+        let listed = hook_git(repo)
+            .args(["ls-tree", "-r", "-z", treeish])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())?;
+        let mut entries = HashMap::new();
+        let mut wanted = Vec::new();
+        for entry in String::from_utf8_lossy(&listed.stdout).split('\0') {
+            let Some((described, path)) = entry.split_once('\t') else {
+                continue;
+            };
+            if from_elsewhere && real.join(path).starts_with(&self.repo_root) {
+                continue;
+            }
+            let entry = Entry {
+                mode: described.split(' ').next()?.to_string(),
+                id: described.rsplit(' ').next()?.to_string(),
+            };
+            let file = copy.join(path);
+            if entry.mode == "160000" {
+                std::fs::create_dir_all(&file).ok()?;
+                let module = at.join(path);
+                if module.join(".git").exists() {
+                    self.export(Some(&module), &module, &entry.id);
+                }
+                continue;
+            }
+            if entry.is_link() || cargo_reads(path) {
+                wanted.push(Wanted {
+                    path: path.to_string(),
+                    setting: is_cargo_setting(path).then(|| path.to_string()),
+                    linked: false,
+                });
+            } else if is_rust_source(path) {
+                std::fs::create_dir_all(file.parent()?).ok()?;
+                File::create(file).ok()?;
+            }
+            entries.insert(path.to_string(), entry);
+        }
+        while !wanted.is_empty() {
+            let inside: Vec<Wanted> = wanted
+                .iter()
+                .flat_map(|want| want.settings_inside(&entries))
+                .collect();
+            wanted.extend(inside);
+            let found: Vec<(Wanted, Entry)> = wanted
+                .drain(..)
+                .filter_map(|want| entries.remove(&want.path).map(|entry| (want, entry)))
+                .collect();
+            let ids: Vec<String> = found.iter().map(|(_, entry)| entry.id.clone()).collect();
+            for ((want, entry), blob) in found.iter().zip(blobs(repo, &ids)?) {
+                let file = copy.join(&want.path);
+                std::fs::create_dir_all(file.parent()?).ok()?;
+                entry.write(&blob, &file).ok()?;
+                wanted.extend(entry.names(&want.path, want.setting.as_deref(), &blob));
+            }
+        }
+        Some(())
+    }
+
+    fn copy_of(&self, folder: &Path) -> PathBuf {
+        self.root.join(folder.strip_prefix("/").unwrap_or(folder))
+    }
+
     fn self_dir(&self) -> PathBuf {
-        self.root.join("self")
+        self.copy_of(&self.repo_root)
+    }
+
+    fn resolve(&self) -> Result<(), String> {
+        let out = Command::new("cargo")
+            .args(["metadata", "--format-version", "1"])
+            .current_dir(self.self_dir())
+            .output()
+            .map_err(|error| error.to_string())?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&out.stderr)
+            .replace(
+                &*self
+                    .root
+                    .canonicalize()
+                    .unwrap_or_default()
+                    .to_string_lossy(),
+                "",
+            )
+            .replace(&*self.root.to_string_lossy(), "");
+        Err(said
+            .find("error: ")
+            .map_or("cargo metadata failed", |start| &said[start + 7..])
+            .split("Caused by:")
+            .filter_map(|cause| cause.trim().lines().next())
+            .collect::<Vec<_>>()
+            .join(": "))
     }
 }
 
@@ -334,10 +671,6 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
-}
-
-fn cargo_in(dir: &Path, args: &[&str]) -> bool {
-    status_ok("cargo", args, Some(dir))
 }
 
 /// Run clippy in diagnostic mode (reuses the warm target dir) and stage its
@@ -417,7 +750,7 @@ fn clippy_fix(
     repo_root: &Path,
     staged_set: &HashSet<&str>,
     pre_wip: &HashSet<String>,
-    edition: &str,
+    editions: &mut Editions,
     pathspec_mode: bool,
 ) {
     let ws_root = output(
@@ -564,7 +897,8 @@ fn clippy_fix(
             ));
             continue;
         };
-        let fixed = rustfmt(fixed.as_bytes(), edition).unwrap_or_else(|| fixed.into_bytes());
+        let fixed = rustfmt(&file, fixed.as_bytes(), &editions.of(&file))
+            .unwrap_or_else(|| fixed.into_bytes());
         if fixed == code.as_bytes() {
             continue;
         }
@@ -578,7 +912,7 @@ fn clippy_fix(
     }
     let staged: Vec<String> = keep_fixes_that_compile(&args, repo_root, &ws_root, applied)
         .into_iter()
-        .filter(|fix| stage_bytes(&fix.file, &fix.fixed))
+        .filter(|fix| stage_bytes(&fix.file, Some(&fix.original), &fix.fixed))
         .map(|fix| fix.file)
         .collect();
     if !staged.is_empty() {
@@ -689,55 +1023,40 @@ fn keep_fixes_that_compile(
 /// when it was untouched since hook start (`lock_at_start`); a contended
 /// tree lock is left alone.
 fn freshen_lock(repo_root: &Path, lock_at_start: Option<&[u8]>) {
-    let is_workspace = std::fs::read_to_string(repo_root.join("Cargo.toml"))
-        .is_ok_and(|s| s.lines().any(is_workspace_header));
+    if status_ok("git", &["check-ignore", "-q", "Cargo.lock"], None) {
+        return;
+    }
+    if index_mode("Cargo.lock") == "120000" {
+        warn("Cargo.lock left as it was: it is a symlink");
+        return;
+    }
     let staged_lock = index_blob("Cargo.lock");
-
-    let new_bytes = if is_workspace {
-        // In-place: the root lock is the right lock for a workspace root.
-        // Resolution rewrites the tree lock, so back off when the tree copy
-        // carries someone's pre-run edits.
-        if staged_lock.as_deref() != lock_at_start {
-            if !cargo_in(
-                repo_root,
-                &["metadata", "--locked", "--format-version", "1"],
-            ) {
-                warn(
-                    "workspace Cargo.lock is stale but has local edits; leaving it alone (CI will fail)",
-                );
-            }
-            return;
-        }
-        if !cargo_in(repo_root, &["metadata", "--format-version", "1"]) {
-            warn("workspace Cargo.lock could not be resolved (CI will fail)");
-            return;
-        }
-        let Ok(bytes) = std::fs::read(repo_root.join("Cargo.lock")) else {
-            return;
-        };
-        bytes
-    } else {
-        // Standalone: resolve in the scratch export — index-derived, so
-        // tree contention never blocks the staged fix.
-        let Some(scratch) = Scratch::build(repo_root) else {
-            return;
-        };
-        let selfd = scratch.self_dir();
-        if !cargo_in(&selfd, &["metadata", "--format-version", "1"]) {
-            warn("Cargo.lock could not be resolved standalone (CI will fail)");
-            return;
-        }
-        let Ok(bytes) = std::fs::read(selfd.join("Cargo.lock")) else {
-            return;
-        };
-        // Sync the tree copy only when it was untouched at hook start.
-        if lock_at_start == staged_lock.as_deref() {
-            let _ = std::fs::write(repo_root.join("Cargo.lock"), &bytes);
-        }
-        bytes
+    if staged_lock.is_none() && lock_at_start.is_some() {
+        warn("Cargo.lock isn't staged, so this commit goes without it");
+        return;
+    }
+    let Some(scratch) = Scratch::build(repo_root, staged_lock.as_deref()) else {
+        return;
     };
+    let selfd = scratch.self_dir();
+    if let Err(reason) = scratch.resolve() {
+        warn(&format!(
+            "Cargo.lock left as it was: cargo could not resolve this commit on its own ({reason})"
+        ));
+        return;
+    }
+    let Ok(new_bytes) = std::fs::read(selfd.join("Cargo.lock")) else {
+        return;
+    };
+    if lock_at_start == staged_lock.as_deref() {
+        match lock_at_start {
+            Some(known) => replace_unless_edited("Cargo.lock", known, &new_bytes),
+            None => create("Cargo.lock", &new_bytes),
+        };
+    }
 
-    if staged_lock.as_deref() != Some(new_bytes.as_slice()) && stage_bytes("Cargo.lock", &new_bytes)
+    if staged_lock.as_deref() != Some(new_bytes.as_slice())
+        && stage_bytes("Cargo.lock", staged_lock.as_deref(), &new_bytes)
     {
         eprintln!("commit-fix: refreshed Cargo.lock");
     }
@@ -885,7 +1204,7 @@ fn biome_fix(config: &str, staged_names: &[String]) {
             ));
             continue;
         };
-        if formatted == fix.blob || !stage_bytes(&fix.file, &formatted) {
+        if formatted == fix.blob || !stage_bytes(&fix.file, Some(&fix.blob), &formatted) {
             continue;
         }
         replace_unless_edited(&fix.file, &fix.blob, &formatted);
@@ -939,6 +1258,35 @@ pub fn run() {
     }
 }
 
+fn format_all_unedited(
+    repo_root: &Path,
+    files: &[String],
+    edition: &str,
+) -> Vec<(String, Vec<u8>, Vec<u8>)> {
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = files
+            .chunks(files.len().div_ceil(8).max(1))
+            .map(|chunk| {
+                scope.spawn(move || {
+                    let unformatted = unformatted(chunk, edition);
+                    chunk
+                        .iter()
+                        .filter(|file| unformatted.contains(&repo_root.join(file)))
+                        .filter_map(|file| {
+                            let (tree, want) = format_unedited(file, edition)?;
+                            Some((file.clone(), tree, want))
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().unwrap_or_default())
+            .collect()
+    })
+}
+
 fn fix_rust(repo_root: &Path, staged_names: &[String], pathspec_mode: bool) {
     // Unstaged-modified files before we touch anything: ride-along cleanup
     // never stages these (their tree state is someone's work in progress).
@@ -950,7 +1298,7 @@ fn fix_rust(repo_root: &Path, staged_names: &[String], pathspec_mode: bool) {
     // legitimately rewrite a stale lock, and that must not read as WIP.
     let lock_at_start = std::fs::read(repo_root.join("Cargo.lock")).ok();
 
-    let edition = manifest_edition(repo_root);
+    let mut editions = Editions::default();
 
     let staged_set: HashSet<&str> = staged_names.iter().map(String::as_str).collect();
 
@@ -959,43 +1307,28 @@ fn fix_rust(repo_root: &Path, staged_names: &[String], pathspec_mode: bool) {
         let Some(blob) = index_blob(f) else {
             continue; // e.g. staged deletion
         };
-        let Some(want) = rustfmt(&blob, &edition) else {
+        let Some(want) = rustfmt(f, &blob, &editions.of(f)) else {
             warn(&format!("could not format staged {f} (CI will fail)"));
             continue;
         };
-        if want != blob && stage_bytes(f, &want) {
+        if want != blob && stage_bytes(f, Some(&blob), &want) {
             replace_unless_edited(f, &blob, &want);
             staged.push(f.clone());
         }
     }
 
     if !pathspec_mode {
-        let bystanders: Vec<String> = git_paths(&["ls-files", "-z", "--", "*.rs"])
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|f| !staged_set.contains(f.as_str()) && !pre_wip.contains(f))
-            .collect();
-        let mut formatted = Vec::new();
-        std::thread::scope(|scope| {
-            let workers: Vec<_> = bystanders
-                .chunks(bystanders.len().div_ceil(8).max(1))
-                .map(|chunk| {
-                    let edition = &edition;
-                    scope.spawn(move || {
-                        chunk
-                            .iter()
-                            .filter_map(|f| Some((f.clone(), format_unedited(f, edition)?)))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .collect();
-            for worker in workers {
-                formatted.extend(worker.join().unwrap_or_default());
+        let mut bystanders: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for file in git_paths(&["ls-files", "-z", "--", "*.rs"]).unwrap_or_default() {
+            if !staged_set.contains(file.as_str()) && !pre_wip.contains(&file) {
+                bystanders.entry(editions.of(&file)).or_default().push(file);
             }
-        });
-        for (f, want) in formatted {
-            if stage_bytes(&f, &want) {
-                staged.push(f);
+        }
+        for (edition, files) in &bystanders {
+            for (file, tree, want) in format_all_unedited(repo_root, files, edition) {
+                if stage_bytes(&file, Some(&tree), &want) {
+                    staged.push(file);
+                }
             }
         }
     }
@@ -1010,7 +1343,13 @@ fn fix_rust(repo_root: &Path, staged_names: &[String], pathspec_mode: bool) {
 
     // Clippy needs a build — only pay for it when the commit touches Rust.
     if commits_rust {
-        clippy_fix(repo_root, &staged_set, &pre_wip, &edition, pathspec_mode);
+        clippy_fix(
+            repo_root,
+            &staged_set,
+            &pre_wip,
+            &mut editions,
+            pathspec_mode,
+        );
     }
     if commits_manifest {
         if pathspec_mode && !staged_set.contains("Cargo.lock") {

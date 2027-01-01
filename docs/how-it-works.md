@@ -9,6 +9,9 @@ On every commit:
    nothing happening in the working tree can block it. Your working copy gets
    the same formatting only if it still matches what you staged. Tracked `.rs`
    files that nobody has edited are formatted too, and go into the commit.
+   Each file follows the `rustfmt.toml` nearest to it, and the edition its own
+   crate states. Nightly rustfmt's
+   `ignore` list isn't applied to staged files.
 2. If the commit stages Rust code or a manifest, runs `cargo clippy` on each
    package that owns a staged file, in diagnostic mode (no scratch build —
    it reuses your warm target dir) and applies machine-applicable fixes crate-wide via
@@ -23,10 +26,14 @@ On every commit:
    that doesn't compile — someone's mid-edit code anywhere in the dep
    graph — skips this pass with one warning naming the first error. Commits that touch no Rust
    never pay for a build.
-3. If the commit changes `Cargo.toml`, freshens `Cargo.lock` and stages it —
-   including the case where the repo is checked out inside an umbrella
-   workspace but CI builds it standalone (resolution runs in a momentary
-   scratch export with `path = "../x"` dependencies as flat siblings).
+3. If the commit changes `Cargo.toml`, freshens `Cargo.lock` and stages it,
+   unless git ignores `Cargo.lock` or you haven't added it yet. The lock is
+   worked out in a momentary copy of what Cargo reads from the commit, its
+   submodules and the last commit of any repo its `../` paths lead to. The copy
+   holds manifests and Cargo settings, never your assets. A dependency someone hasn't committed yet stays out of it, and a
+   repo checked out inside an umbrella workspace gets the lock its own CI needs.
+   If cargo can't resolve that export, the lock stays as it was and a warning
+   gives cargo's reason.
 4. If the repo has a Biome config at its root (`biome.json`, `biome.jsonc`,
    `.biome.json` or `.biome.jsonc`), each staged file in a language Biome
    formats is formatted with that config **into the commit in flight**: the
@@ -53,6 +60,8 @@ never stashes, and never lets a change it isn't sure of into a commit:
   change what gets committed, no matter when it lands.
 - Staged-file fmt and lock fixes are pure functions of the commit's own
   content, so they apply even when another session is editing the same file.
+- If someone stages a file again while commit-fix is working on it, what they
+  staged stays, and a warning names the file.
 - A file with unfinished edits is never rewritten. commit-fix reads the file
   again just before writing a fix, and leaves it alone if it has changed since
   the fix was worked out.

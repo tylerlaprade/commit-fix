@@ -10,8 +10,16 @@ const FORMATTED: &str = "pub fn probe(x: i32) -> i32 {\n    x + 1\n}\n";
 // What the full pipeline produces: fmt plus clippy's must_use_candidate fix.
 const FIXED: &str = "#[must_use]\npub fn probe(x: i32) -> i32 {\n    x + 1\n}\n";
 
+fn command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
 fn sh(dir: &Path, cmd: &str, args: &[&str]) -> std::process::Output {
-    let out = Command::new(cmd)
+    let out = command(cmd)
         .args(args)
         .current_dir(dir)
         .output()
@@ -45,16 +53,25 @@ fn init_repo(name: &str) -> PathBuf {
             .subsec_nanos()
     ));
     let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    sh(&dir, "git", &["init", "-q"]);
+    start_git(&dir);
+    dir
+}
+
+fn start_git(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    sh(dir, "git", &["init", "-q"]);
     for (k, v) in [
         ("user.email", "t@t"),
         ("user.name", "t"),
         ("commit.gpgsign", "false"),
     ] {
-        sh(&dir, "git", &["config", k, v]);
+        sh(dir, "git", &["config", k, v]);
     }
-    dir
+}
+
+fn commit_all(dir: &Path) {
+    sh(dir, "git", &["add", "-A"]);
+    sh(dir, "git", &["commit", "-qm", "all"]);
 }
 
 /// Fresh package repo with one committed lib.rs; returns its path.
@@ -75,7 +92,7 @@ fn make_repo(name: &str) -> PathBuf {
 
 /// Runs the hook and returns what it printed to stderr.
 fn run_hook(dir: &Path, envs: &[(&str, &str)]) -> String {
-    let mut c = Command::new(BIN);
+    let mut c = command(BIN);
     c.current_dir(dir).env_remove("GIT_INDEX_FILE");
     for (k, v) in envs {
         c.env(k, v);
@@ -137,6 +154,413 @@ fn unfinished_edits_stay_as_they_were_typed() {
     assert_eq!(read(&dir, "src/other.rs"), wip);
 }
 
+fn path_that_first_runs(dir: &Path, program: &str, script: &str) -> String {
+    let find = ["-c", &format!("command -v {program}")];
+    let real = String::from_utf8(sh(dir, "sh", &find).stdout).unwrap();
+    let bin = dir.join(".git/first");
+    std::fs::create_dir_all(&bin).unwrap();
+    let wrapper = bin.join(program);
+    let body = format!("#!/bin/sh\n{script}\nexec '{}' \"$@\"\n", real.trim());
+    std::fs::write(&wrapper, body).unwrap();
+    sh(dir, "chmod", &["+x", wrapper.to_str().unwrap()]);
+    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap())
+}
+
+#[test]
+fn each_file_is_formatted_by_the_settings_nearest_to_it() {
+    let dir = make_repo("nested");
+    let wide = "pub fn wide() -> Vec<&'static str> {\n    vec![\"one hundred and fifty\", \"columns are allowed\", \"in this folder\", \"but not in the others\"]\n}\n";
+    write(&dir, "src/wide/rustfmt.toml", "max_width = 150\n");
+    write(&dir, "src/wide/committed.rs", wide);
+    sh(&dir, "git", &["add", "-A"]);
+    sh(&dir, "git", &["commit", "-qm", "add wide"]);
+    write(&dir, "src/wide/staged.rs", wide);
+    write(&dir, "src/narrow.rs", wide);
+    sh(&dir, "git", &["add", "-A"]);
+    run_hook(&dir, &[]);
+    assert_eq!(staged_blob(&dir, "src/wide/committed.rs"), wide);
+    assert_eq!(staged_blob(&dir, "src/wide/staged.rs"), wide);
+    assert_ne!(staged_blob(&dir, "src/narrow.rs"), wide);
+}
+
+fn make_workspace(name: &str) -> PathBuf {
+    let dir = init_repo(name);
+    write(
+        &dir,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"a\", \"b\", \"c\"]\nresolver = \"3\"\n",
+    );
+    for member in ["a", "b", "c"] {
+        write(
+            &dir,
+            &format!("{member}/Cargo.toml"),
+            &member_manifest(member, ""),
+        );
+        write(&dir, &format!("{member}/src/lib.rs"), "");
+    }
+    sh(&dir, "cargo", &["metadata", "--format-version", "1"]);
+    sh(&dir, "git", &["add", "-A"]);
+    sh(&dir, "git", &["commit", "-qm", "init"]);
+    dir
+}
+
+fn member_manifest(name: &str, dependencies: &str) -> String {
+    format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{dependencies}"
+    )
+}
+
+#[test]
+fn the_lock_holds_only_what_the_commit_depends_on() {
+    let dir = make_workspace("lockown");
+    let on_c = "c = { path = \"../c\" }\n";
+    write(&dir, "a/Cargo.toml", &member_manifest("a", on_c));
+    sh(&dir, "git", &["add", "a/Cargo.toml"]);
+    write(&dir, "b/Cargo.toml", &member_manifest("b", on_c));
+    run_hook(&dir, &[]);
+    let lock = staged_blob(&dir, "Cargo.lock");
+    let depends = |name: &str| {
+        lock.split("[[package]]")
+            .find(|package| package.contains(&format!("name = \"{name}\"")))
+            .unwrap()
+            .contains("dependencies")
+    };
+    assert!(depends("a"), "{lock}");
+    assert!(!depends("b"), "{lock}");
+}
+
+#[test]
+fn a_lock_changed_while_cargo_runs_is_kept() {
+    let dir = make_workspace("lockrace");
+    write(
+        &dir,
+        "a/Cargo.toml",
+        &member_manifest("a", "c = { path = \"../c\" }\n"),
+    );
+    sh(&dir, "git", &["add", "a/Cargo.toml"]);
+    let save = format!(
+        "case $1 in metadata) echo '# saved' >> '{}/Cargo.lock';; esac",
+        dir.display()
+    );
+    run_hook(
+        &dir,
+        &[("PATH", &path_that_first_runs(&dir, "cargo", &save))],
+    );
+    let tree = read(&dir, "Cargo.lock");
+    assert!(tree.contains("# saved"), "{tree}");
+    let staged = staged_blob(&dir, "Cargo.lock");
+    assert!(!staged.contains("# saved"), "{staged}");
+    assert!(git(&dir, &["diff", "--cached", "--name-only"]).contains("Cargo.lock"));
+}
+
+#[test]
+fn an_ignored_lock_stays_out_of_the_commit() {
+    let dir = make_repo("ignoredlock");
+    write(&dir, ".gitignore", "Cargo.lock\ntarget\n");
+    write(&dir, "Cargo.toml", &member_manifest("ignoredlock", ""));
+    sh(&dir, "git", &["add", ".gitignore", "Cargo.toml"]);
+    run_hook(&dir, &[]);
+    assert_eq!(git(&dir, &["ls-files", "Cargo.lock"]), "");
+}
+
+#[test]
+fn an_unstaged_lock_stays_out_of_the_commit() {
+    let dir = make_repo("unstagedlock");
+    write(&dir, "Cargo.lock", "version = 4\n");
+    write(&dir, "Cargo.toml", &member_manifest("unstagedlock", ""));
+    sh(&dir, "git", &["add", "Cargo.toml"]);
+    let said = run_hook(&dir, &[]);
+    assert!(said.contains("Cargo.lock isn't staged"), "{said}");
+    assert_eq!(git(&dir, &["ls-files", "Cargo.lock"]), "");
+}
+
+#[test]
+fn a_lock_cargo_cannot_work_out_is_left_with_the_reason() {
+    let dir = make_workspace("lockreason");
+    let before = staged_blob(&dir, "Cargo.lock");
+    let missing = "gone = { path = \"../../nowhere-at-all\" }\n";
+    write(&dir, "a/Cargo.toml", &member_manifest("a", missing));
+    sh(&dir, "git", &["add", "a/Cargo.toml"]);
+    let said = run_hook(&dir, &[]);
+    assert!(said.contains("Cargo.lock left as it was"), "{said}");
+    assert!(said.contains("gone"), "{said}");
+    assert!(!said.contains("commit-fix-"), "{said}");
+    assert_eq!(staged_blob(&dir, "Cargo.lock"), before);
+}
+
+#[test]
+fn a_member_can_depend_on_a_crate_inside_another_workspace() {
+    let dir = make_workspace("lockreach");
+    let other = dir.with_extension("other");
+    start_git(&other);
+    write(
+        &other,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"crates/*\"]\n[workspace.package]\nversion = \"0.3.0\"\n",
+    );
+    write(
+        &other,
+        "crates/far/Cargo.toml",
+        "[package]\nname = \"far\"\nversion.workspace = true\nedition = \"2024\"\n",
+    );
+    write(&other, "crates/far/src/lib.rs", "");
+    commit_all(&other);
+    let unfinished = read(&other, "Cargo.toml").replace("0.3.0", "0.4.0");
+    write(&other, "Cargo.toml", &unfinished);
+    let name = other.file_name().unwrap().to_str().unwrap();
+    let far = format!("far = {{ path = \"../../{name}/crates/far\" }}\n");
+    write(&dir, "a/Cargo.toml", &member_manifest("a", &far));
+    sh(&dir, "git", &["add", "a/Cargo.toml"]);
+    let said = run_hook(&dir, &[]);
+    let lock = staged_blob(&dir, "Cargo.lock");
+    assert!(
+        lock.contains("name = \"far\"\nversion = \"0.3.0\""),
+        "{said}{lock}"
+    );
+}
+
+#[test]
+fn a_dependency_in_a_submodule_reaches_the_lock() {
+    let dir = make_workspace("lockmodule");
+    let library = make_repo("moduledep");
+    let from = library.to_str().unwrap();
+    let allow = "protocol.file.allow=always";
+    sh(
+        &dir,
+        "git",
+        &["-c", allow, "submodule", "add", "-q", from, "dep"],
+    );
+    commit_all(&dir);
+    let newer = read(&dir, "dep/Cargo.toml").replace("0.1.0", "0.2.0");
+    write(&dir, "dep/Cargo.toml", &newer);
+    for (key, value) in [("user.email", "t@t"), ("user.name", "t")] {
+        sh(&dir.join("dep"), "git", &["config", key, value]);
+    }
+    commit_all(&dir.join("dep"));
+    let on_dep = "moduledep = { path = \"../dep\" }\n";
+    write(&dir, "a/Cargo.toml", &member_manifest("a", on_dep));
+    let root = read(&dir, "Cargo.toml") + "exclude = [\"dep\"]\n";
+    write(&dir, "Cargo.toml", &root);
+    sh(&dir, "git", &["add", "Cargo.toml", "a/Cargo.toml"]);
+    let said = run_hook(&dir, &[]);
+    let lock = staged_blob(&dir, "Cargo.lock");
+    assert!(
+        lock.contains("name = \"moduledep\"\nversion = \"0.1.0\""),
+        "{said}{lock}"
+    );
+}
+
+#[test]
+fn a_sibling_that_depends_back_on_this_repo_does_not_undo_the_commit() {
+    let dir = make_workspace("lockback");
+    let sibling = dir.with_extension("sibling");
+    let this = dir.file_name().unwrap().to_str().unwrap();
+    let back =
+        format!("a = {{ path = \"../../{this}/a\" }}\nb = {{ path = \"../../{this}/b\" }}\n");
+    start_git(&sibling);
+    write(
+        &sibling,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"lib\", \"tool\"]\n",
+    );
+    write(&sibling, "lib/Cargo.toml", &member_manifest("library", ""));
+    write(&sibling, "lib/src/lib.rs", "");
+    write(&sibling, "tool/Cargo.toml", &member_manifest("tool", &back));
+    write(&sibling, "tool/src/lib.rs", "");
+    commit_all(&sibling);
+    let name = sibling.file_name().unwrap().to_str().unwrap();
+    let needs = format!("library = {{ path = \"../../{name}/lib\" }}\n");
+    write(&dir, "a/Cargo.toml", &member_manifest("a", &needs));
+    sh(&dir, "cargo", &["metadata", "--format-version", "1"]);
+    let correct = read(&dir, "Cargo.lock");
+    sh(&dir, "git", &["add", "Cargo.lock", "a/Cargo.toml"]);
+    let said = run_hook(&dir, &[]);
+    assert!(correct.contains("name = \"library\""), "{correct}");
+    assert_eq!(staged_blob(&dir, "Cargo.lock"), correct, "{said}");
+    assert_eq!(read(&dir, "Cargo.lock"), correct, "{said}");
+}
+
+#[test]
+fn a_member_left_out_of_archives_stays_in_the_lock() {
+    let dir = make_workspace("lockignore");
+    write(&dir, "Cargo.toml", "[workspace]\nmembers = [\"[abc]\"]\n");
+    write(&dir, ".gitattributes", "b export-ignore\n");
+    let on_c = "c = { path = \"../c\" }\n";
+    write(&dir, "a/Cargo.toml", &member_manifest("a", on_c));
+    sh(&dir, "git", &["add", "-A"]);
+    let said = run_hook(&dir, &[]);
+    let lock = staged_blob(&dir, "Cargo.lock");
+    assert!(lock.contains("name = \"b\""), "{said}{lock}");
+    assert!(lock.contains("dependencies = [\n \"c\""), "{said}{lock}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cargo_settings_kept_elsewhere_in_the_repo_shape_the_lock() {
+    settings_through_a_link("locksettings", "../ci/cargo.toml", ".cargo/config.toml");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_folder_of_cargo_settings_shapes_the_lock() {
+    settings_through_a_link("lockfolder", "ci", ".cargo");
+}
+
+#[cfg(unix)]
+fn settings_through_a_link(name: &str, target: &str, link: &str) {
+    let dir = make_workspace(name);
+    let settings = "build.rustc-wrapper = \"./tools/wrap.sh\"\n[patch.crates-io]\ntiny-patched = { path = \"tiny\" }\n";
+    write(&dir, "ci/cargo.toml", settings);
+    write(&dir, "ci/config.toml", settings);
+    write(&dir, "tools/wrap.sh", "#!/bin/sh\nexec \"$@\"\n");
+    sh(&dir, "chmod", &["+x", "tools/wrap.sh"]);
+    let link = dir.join(link);
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(target, link).unwrap();
+    write(
+        &dir,
+        "tiny/Cargo.toml",
+        &member_manifest("tiny-patched", ""),
+    );
+    write(&dir, "tiny/src/lib.rs", "");
+    let root = read(&dir, "Cargo.toml") + "exclude = [\"tiny\"]\n";
+    write(&dir, "Cargo.toml", &root);
+    let on_tiny = "tiny-patched = \"0.1\"\n";
+    write(&dir, "a/Cargo.toml", &member_manifest("a", on_tiny));
+    sh(&dir, "git", &["add", "-A"]);
+    let said = run_hook(&dir, &[]);
+    let lock = staged_blob(&dir, "Cargo.lock");
+    assert!(lock.contains("name = \"tiny-patched\""), "{said}{lock}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_lock_that_is_a_symlink_keeps_what_it_points_to() {
+    let dir = make_workspace("locklink");
+    let real = dir.with_extension("lock");
+    std::fs::rename(dir.join("Cargo.lock"), &real).unwrap();
+    let before = std::fs::read(&real).unwrap();
+    std::os::unix::fs::symlink(&real, dir.join("Cargo.lock")).unwrap();
+    commit_all(&dir);
+    write(&dir, "notes/Cargo.toml", &member_manifest("notes", ""));
+    write(&dir, "notes/src/lib.rs", "");
+    let root = read(&dir, "Cargo.toml") + "exclude = [\"notes\"]\n";
+    write(&dir, "Cargo.toml", &root);
+    sh(&dir, "git", &["add", "-A"]);
+    let said = run_hook(&dir, &[]);
+    assert!(said.contains("it is a symlink"), "{said}");
+    assert_eq!(std::fs::read(&real).unwrap(), before);
+}
+
+#[test]
+fn a_file_filter_does_not_run_for_the_lock() {
+    let dir = make_workspace("lockfilter");
+    write(&dir, "art.bin", "art");
+    commit_all(&dir);
+    let ran = dir.join(".git/filter-ran");
+    let smudge = format!("touch '{}'; false", ran.display());
+    for (key, value) in [
+        ("filter.art.smudge", smudge.as_str()),
+        ("filter.art.clean", "cat"),
+        ("filter.art.required", "true"),
+    ] {
+        sh(&dir, "git", &["config", key, value]);
+    }
+    write(&dir, ".gitattributes", "*.bin filter=art\n");
+    let on_c = "c = { path = \"../c\" }\n";
+    write(&dir, "a/Cargo.toml", &member_manifest("a", on_c));
+    sh(&dir, "git", &["add", ".gitattributes", "a/Cargo.toml"]);
+    let said = run_hook(&dir, &[]);
+    let lock = staged_blob(&dir, "Cargo.lock");
+    assert!(lock.contains("dependencies = [\n \"c\""), "{said}{lock}");
+    assert!(!ran.exists());
+}
+
+#[test]
+fn a_scratch_folder_is_removed_once_its_run_is_gone() {
+    let dir = make_workspace("lockscratch");
+    let temp = dir.join(".git/temp");
+    let left = temp.join("commit-fix-1-1");
+    let in_use = temp.join("commit-fix-2-2");
+    for folder in [&left, &in_use] {
+        write(folder, ".running", "");
+    }
+    let running = std::fs::File::open(in_use.join(".running")).unwrap();
+    running.lock().unwrap();
+    let on_c = "c = { path = \"../c\" }\n";
+    write(&dir, "a/Cargo.toml", &member_manifest("a", on_c));
+    sh(&dir, "git", &["add", "a/Cargo.toml"]);
+    run_hook(&dir, &[("TMPDIR", temp.to_str().unwrap())]);
+    assert!(!left.exists());
+    assert!(in_use.exists());
+    assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 1);
+}
+
+#[test]
+fn a_file_staged_again_while_rustfmt_runs_keeps_what_was_staged() {
+    let dir = make_repo("restaged");
+    write(&dir, "src/lib.rs", UNFORMATTED);
+    sh(&dir, "git", &["add", "src/lib.rs"]);
+    let newer = "pub fn newer() {}\n";
+    write(&dir, "newer.txt", newer);
+    let restage = format!(
+        "cd '{}' && cp newer.txt src/lib.rs && git add src/lib.rs",
+        dir.display()
+    );
+    let script = format!("({restage})");
+    let path = path_that_first_runs(&dir, "rustfmt", &script);
+    let said = run_hook(&dir, &[("PATH", &path)]);
+    assert_eq!(staged_blob(&dir, "src/lib.rs"), newer, "{said}");
+    assert!(said.contains("staged again"), "{said}");
+}
+
+#[test]
+fn each_member_is_formatted_in_its_own_edition() {
+    let dir = init_repo("editions");
+    write(&dir, "rustfmt.toml", "");
+    write(
+        &dir,
+        "Cargo.toml",
+        "[workspace]\nmembers = [\"old\", \"new\"]\nresolver = \"3\"\n",
+    );
+    let by_2021 = "mod m {\n    pub fn a10() {}\n    pub fn a9() {}\n}\npub use m::{a10, a9};\n";
+    let by_2024 = by_2021.replace("{a10, a9}", "{a9, a10}");
+    let manifest = member_manifest("old", "").replace("2024", "2021");
+    write(&dir, "old/Cargo.toml", &manifest);
+    write(&dir, "new/Cargo.toml", &member_manifest("new", ""));
+    write(&dir, "old/src/lib.rs", "mod rides;\n");
+    write(&dir, "old/src/rides.rs", by_2021);
+    write(&dir, "new/src/lib.rs", "");
+    commit_all(&dir);
+    write(&dir, "old/src/lib.rs", by_2021);
+    write(&dir, "new/src/lib.rs", by_2021);
+    sh(&dir, "git", &["add", "-A"]);
+    run_hook(&dir, &[]);
+    assert_eq!(staged_blob(&dir, "old/src/lib.rs"), by_2021);
+    assert_eq!(staged_blob(&dir, "old/src/rides.rs"), by_2021);
+    assert_eq!(staged_blob(&dir, "new/src/lib.rs"), by_2024);
+}
+
+#[test]
+fn a_vendored_dependency_reaches_the_lock() {
+    let dir = make_repo("lockvendor");
+    write(
+        &dir,
+        ".cargo/config.toml",
+        "[source.crates-io]\nreplace-with = \"vendored\"\n[source.vendored]\ndirectory = \"vendor\"\n",
+    );
+    write(&dir, "vendor/tiny/Cargo.toml", &member_manifest("tiny", ""));
+    write(&dir, "vendor/tiny/src/lib.rs", "");
+    let checksum = format!("{{\"files\":{{}},\"package\":\"{}\"}}", "0".repeat(64));
+    write(&dir, "vendor/tiny/.cargo-checksum.json", &checksum);
+    commit_all(&dir);
+    let manifest = member_manifest("lockvendor", "tiny = \"0.1\"\n");
+    write(&dir, "Cargo.toml", &manifest);
+    sh(&dir, "git", &["add", "Cargo.toml"]);
+    let said = run_hook(&dir, &[]);
+    assert!(staged_blob(&dir, "Cargo.lock").contains("tiny"), "{said}");
+}
+
 #[test]
 fn an_edit_saved_while_rustfmt_runs_is_kept() {
     let dir = make_repo("midrun");
@@ -145,19 +569,14 @@ fn an_edit_saved_while_rustfmt_runs_is_kept() {
     sh(&dir, "git", &["commit", "-qm", "add other"]);
     write(&dir, "src/lib.rs", UNFORMATTED);
     sh(&dir, "git", &["add", "src/lib.rs"]);
-    let real = String::from_utf8(sh(&dir, "sh", &["-c", "command -v rustfmt"]).stdout).unwrap();
-    let bin = dir.join(".git/editing-rustfmt");
-    std::fs::create_dir_all(&bin).unwrap();
-    let editing = bin.join("rustfmt");
-    let script = format!(
-        "#!/bin/sh\nfor f in lib other; do echo '// saved' >> '{}'/src/$f.rs; done\nexec '{}' \"$@\"\n",
-        dir.display(),
-        real.trim()
+    let save = format!(
+        "for f in lib other; do echo '// saved' >> '{}'/src/$f.rs; done",
+        dir.display()
     );
-    std::fs::write(&editing, script).unwrap();
-    sh(&dir, "chmod", &["+x", editing.to_str().unwrap()]);
-    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
-    run_hook(&dir, &[("PATH", &path)]);
+    run_hook(
+        &dir,
+        &[("PATH", &path_that_first_runs(&dir, "rustfmt", &save))],
+    );
     for file in ["src/lib.rs", "src/other.rs"] {
         let tree = read(&dir, file);
         assert!(
@@ -292,7 +711,8 @@ fn regenerates_standalone_lock_with_sibling_dep() {
         "[package]\nname = \"maincrate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\ndepcrate = { path = \"../depcrate\" }\n",
     );
     sh(&main, "git", &["add", "Cargo.toml"]);
-    run_hook(&main, &[]);
+    let git_dir = main.join(".git");
+    run_hook(&main, &[("GIT_DIR", git_dir.to_str().unwrap())]);
     let staged = git(&main, &["diff", "--cached", "--name-only"]);
     assert!(
         staged.contains("Cargo.lock"),
@@ -423,7 +843,7 @@ fn a_staged_member_outside_the_default_members_is_linted() {
         "#![warn(clippy::missing_panics_doc)]\npub fn head(v: &[i32]) -> i32 {\n    *v.first().unwrap()\n}\n",
     );
     sh(&dir, "git", &["add", "back/src/lib.rs"]);
-    let out = Command::new(BIN).current_dir(&dir).output().unwrap();
+    let out = command(BIN).current_dir(&dir).output().unwrap();
     assert!(out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -438,7 +858,7 @@ fn unfixable_clippy_warning_is_reported() {
     let code = "#![warn(clippy::missing_panics_doc)]\npub fn head(v: &[i32]) -> i32 {\n    *v.first().unwrap()\n}\n";
     write(&dir, "src/lib.rs", code);
     sh(&dir, "git", &["add", "src/lib.rs"]);
-    let out = Command::new(BIN).current_dir(&dir).output().unwrap();
+    let out = command(BIN).current_dir(&dir).output().unwrap();
     assert!(out.status.success());
     assert!(
         String::from_utf8_lossy(&out.stderr).contains("missing_panics_doc"),
@@ -458,7 +878,7 @@ fn broken_tree_skips_clippy_and_names_the_error() {
     write(&dir, "src/lib.rs", &format!("pub mod part;\n{UNFORMATTED}"));
     sh(&dir, "git", &["add", "src/lib.rs"]);
     write(&dir, "src/part.rs", "pub fn half(");
-    let out = Command::new(BIN).current_dir(&dir).output().unwrap();
+    let out = command(BIN).current_dir(&dir).output().unwrap();
     assert!(out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -485,7 +905,7 @@ fn a_fix_that_does_not_compile_is_backed_out() {
         &format!("pub mod menus;\n{UNFORMATTED}"),
     );
     sh(&dir, "git", &["add", "src/lib.rs"]);
-    let out = Command::new(BIN).current_dir(&dir).output().unwrap();
+    let out = command(BIN).current_dir(&dir).output().unwrap();
     assert!(out.status.success(), "hook must always exit 0");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -508,7 +928,7 @@ fn never_blocks_when_cargo_missing() {
     let dir = make_repo("nocargo");
     write(&dir, "src/lib.rs", UNFORMATTED);
     sh(&dir, "git", &["add", "src/lib.rs"]);
-    let out = Command::new(BIN)
+    let out = command(BIN)
         .current_dir(&dir)
         .env("PATH", "/usr/bin:/bin")
         .output()
